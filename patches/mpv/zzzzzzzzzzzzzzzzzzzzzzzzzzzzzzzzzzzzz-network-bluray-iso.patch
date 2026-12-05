@@ -1,0 +1,121 @@
+diff --git a/options/options.h b/options/options.h
+--- a/options/options.h
++++ b/options/options.h
+@@ -167,6 +167,7 @@
+     char *bluray_device;
+     char *keyfile;
+     char *bluray_network_root;
++    char *bluray_network_image;
+     int angle;
+     int min_title_length;
+     int region;
+diff --git a/stream/bluray_network.h b/stream/bluray_network.h
+--- a/stream/bluray_network.h
++++ b/stream/bluray_network.h
+@@ -171,3 +171,66 @@
+     av_dict_set(&ctx->options, "timeout", "15000000", 0);
+     return bd_open_files(bd, ctx, bd_network_open_dir, bd_network_open_file);
+ }
++
++#define BD_IMAGE_BLOCK_SIZE 2048
++
++struct bd_network_image {
++    struct stream *parent;
++    AVIOContext *input;
++    int64_t size;
++};
++
++static int bd_image_cancel(void *opaque)
++{
++    struct bd_network_image *image = opaque;
++    return mp_cancel_test(image->parent->cancel);
++}
++
++static int bd_image_read_blocks(void *opaque, void *buffer, int lba, int blocks)
++{
++    struct bd_network_image *image = opaque;
++    if (lba < 0 || blocks < 0 || blocks > INT_MAX / BD_IMAGE_BLOCK_SIZE ||
++        bd_image_cancel(image))
++        return -1;
++
++    int64_t offset = (int64_t)lba * BD_IMAGE_BLOCK_SIZE;
++    int bytes = blocks * BD_IMAGE_BLOCK_SIZE;
++    if (offset > image->size || bytes > image->size - offset ||
++        avio_seek(image->input, offset, SEEK_SET) != offset)
++        return -1;
++    return avio_read(image->input, buffer, bytes) == bytes ? blocks : -1;
++}
++
++static void bd_image_close(void *opaque)
++{
++    struct bd_network_image *image = opaque;
++    avio_closep(&image->input);
++}
++
++static int bd_network_open_image(BLURAY *bd, struct stream *s, const char *url)
++{
++    // The app supplies an authenticated SMB session through its loopback proxy.
++    if (strncmp(url, "http://127.0.0.1:", 17) || strpbrk(url, "@?#\r\n"))
++        return 0;
++
++    struct bd_network_image *image = talloc_zero(s, struct bd_network_image);
++    image->parent = s;
++    talloc_set_destructor(image, bd_image_close);
++    AVIOInterruptCB cancel = {.callback = bd_image_cancel, .opaque = image};
++    AVDictionary *options = NULL;
++    av_dict_set(&options, "max_redirects", "0", 0);
++    av_dict_set(&options, "protocol_whitelist", "http,tcp", 0);
++    av_dict_set(&options, "rw_timeout", "15000000", 0);
++    av_dict_set(&options, "timeout", "15000000", 0);
++    int result = avio_open2(&image->input, url, AVIO_FLAG_READ, &cancel, &options);
++    av_dict_free(&options);
++    if (result >= 0 && (image->input->seekable & AVIO_SEEKABLE_NORMAL)) {
++        image->size = avio_size(image->input);
++        if (image->size > 0 && bd_open_stream(bd, image, bd_image_read_blocks))
++            return 1;
++    }
++
++    MP_ERR(s, "Network Blu-ray ISO open or seek failed (code=%d).\n", result);
++    // The context is a child of s so it stays valid through bd_close().
++    return 0;
++}
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -86,6 +86,7 @@
+         {"device", OPT_STRING(bluray_device), .flags = M_OPT_FILE},
+         {"key-file", OPT_STRING(keyfile), .flags = M_OPT_FILE},
+         {"network-root", OPT_STRING(bluray_network_root)},
++        {"network-image", OPT_STRING(bluray_network_image)},
+         {"angle", OPT_INT(angle), M_RANGE(1, 999)},
+         {"min-title-length", OPT_INT(min_title_length), M_RANGE(0, 86400)},
+         {"region", OPT_CHOICE(region, {"auto", 0}, {"a", 1}, {"b", 2}, {"c", 4})},
+@@ -1531,9 +1532,16 @@
+     if (b->opts->keyfile && b->opts->keyfile[0])
+         keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
+     const char *network_root = b->opts->bluray_network_root;
+-    bool network = network_root && network_root[0];
+-    int opened = network ? bd_network_open(bd, s, device_tmp, network_root)
+-                         : bd_open_disc(bd, device_tmp, keyfile);
++    const char *network_image = b->opts->bluray_network_image;
++    bool use_image = network_image && network_image[0];
++    bool use_root = network_root && network_root[0];
++    int opened;
++    if (use_image) {
++        opened = bd_network_open_image(bd, s, network_image);
++    } else {
++        opened = use_root ? bd_network_open(bd, s, device_tmp, network_root)
++                          : bd_open_disc(bd, device_tmp, keyfile);
++    }
+     talloc_free(keyfile);
+     talloc_free(device_tmp);
+     if (!opened) {
+@@ -1543,7 +1551,7 @@
+         goto err;
+     }
+ 
+-    if (network) {
++    if (use_image || use_root) {
+         s->streaming = true;
+         s->is_network = true;
+     }

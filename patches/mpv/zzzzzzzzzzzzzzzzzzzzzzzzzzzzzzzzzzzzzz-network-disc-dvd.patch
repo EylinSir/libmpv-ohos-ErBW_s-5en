@@ -1,0 +1,506 @@
+diff --git a/options/options.h b/options/options.h
+--- a/options/options.h
++++ b/options/options.h
+@@ -167,7 +167,6 @@
+     char *bluray_device;
+     char *keyfile;
+     char *bluray_network_root;
+-    char *bluray_network_image;
+     int angle;
+     int min_title_length;
+     int region;
+@@ -271,6 +270,7 @@
+     int edition_id;
+     bool flatten_editions;
+     bool disc_menu;
++    char *network_disc_image;
+     bool show_dependent_tracks;
+     bool initial_audio_sync;
+     double sync_max_video_change;
+diff --git a/options/options.c b/options/options.c
+--- a/options/options.c
++++ b/options/options.c
+@@ -602,6 +602,7 @@
+     {"edition", OPT_CHOICE(edition_id, {"auto", -1}), M_RANGE(0, 8190)},
+     {"flatten-editions", OPT_BOOL(flatten_editions)},
+     {"disc-menu", OPT_BOOL(disc_menu)},
++    {"network-disc-image", OPT_STRING(network_disc_image)},
+     {"show-dependent-tracks", OPT_BOOL(show_dependent_tracks)},
+ #if HAVE_LIBBLURAY
+     {"bluray", OPT_SUBSTRUCT(stream_bluray_opts, stream_bluray_conf)},
+diff --git a/stream/bluray_network.h b/stream/bluray_network.h
+--- a/stream/bluray_network.h
++++ b/stream/bluray_network.h
+@@ -172,65 +172,27 @@
+     return bd_open_files(bd, ctx, bd_network_open_dir, bd_network_open_file);
+ }
+ 
++#include "network_disc.h"
++
+ #define BD_IMAGE_BLOCK_SIZE 2048
+-
+-struct bd_network_image {
+-    struct stream *parent;
+-    AVIOContext *input;
+-    int64_t size;
+-};
+-
+-static int bd_image_cancel(void *opaque)
+-{
+-    struct bd_network_image *image = opaque;
+-    return mp_cancel_test(image->parent->cancel);
+-}
+ 
+ static int bd_image_read_blocks(void *opaque, void *buffer, int lba, int blocks)
+ {
+-    struct bd_network_image *image = opaque;
+-    if (lba < 0 || blocks < 0 || blocks > INT_MAX / BD_IMAGE_BLOCK_SIZE ||
+-        bd_image_cancel(image))
++    struct network_disc *disc = opaque;
++    if (lba < 0 || blocks < 0 || blocks > INT_MAX / BD_IMAGE_BLOCK_SIZE)
+         return -1;
+ 
+     int64_t offset = (int64_t)lba * BD_IMAGE_BLOCK_SIZE;
+     int bytes = blocks * BD_IMAGE_BLOCK_SIZE;
+-    if (offset > image->size || bytes > image->size - offset ||
+-        avio_seek(image->input, offset, SEEK_SET) != offset)
++    if (offset > disc->size || bytes > disc->size - offset ||
++        network_disc_seek(disc, offset) < 0)
+         return -1;
+-    return avio_read(image->input, buffer, bytes) == bytes ? blocks : -1;
+-}
+-
+-static void bd_image_close(void *opaque)
+-{
+-    struct bd_network_image *image = opaque;
+-    avio_closep(&image->input);
++    return network_disc_read(disc, buffer, bytes) == bytes ? blocks : -1;
+ }
+ 
+ static int bd_network_open_image(BLURAY *bd, struct stream *s, const char *url)
+ {
+-    // The app supplies an authenticated SMB session through its loopback proxy.
+-    if (strncmp(url, "http://127.0.0.1:", 17) || strpbrk(url, "@?#\r\n"))
+-        return 0;
+-
+-    struct bd_network_image *image = talloc_zero(s, struct bd_network_image);
+-    image->parent = s;
+-    talloc_set_destructor(image, bd_image_close);
+-    AVIOInterruptCB cancel = {.callback = bd_image_cancel, .opaque = image};
+-    AVDictionary *options = NULL;
+-    av_dict_set(&options, "max_redirects", "0", 0);
+-    av_dict_set(&options, "protocol_whitelist", "http,tcp", 0);
+-    av_dict_set(&options, "rw_timeout", "15000000", 0);
+-    av_dict_set(&options, "timeout", "15000000", 0);
+-    int result = avio_open2(&image->input, url, AVIO_FLAG_READ, &cancel, &options);
+-    av_dict_free(&options);
+-    if (result >= 0 && (image->input->seekable & AVIO_SEEKABLE_NORMAL)) {
+-        image->size = avio_size(image->input);
+-        if (image->size > 0 && bd_open_stream(bd, image, bd_image_read_blocks))
+-            return 1;
+-    }
+-
+-    MP_ERR(s, "Network Blu-ray ISO open or seek failed (code=%d).\n", result);
+-    // The context is a child of s so it stays valid through bd_close().
+-    return 0;
++    struct network_disc *disc = network_disc_open(s, url);
++    // The stream owns the reader and closes the disc before freeing it.
++    return disc && bd_open_stream(bd, disc, bd_image_read_blocks);
+ }
+diff --git a/stream/network_disc.h b/stream/network_disc.h
+new file mode 100644
+--- /dev/null
++++ b/stream/network_disc.h
+@@ -0,0 +1,88 @@
++/* Seekable loopback input for network disc images.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef MP_NETWORK_DISC_H
++#define MP_NETWORK_DISC_H
++
++#include <string.h>
++#include <strings.h>
++#include <libavformat/avio.h>
++#include <libavutil/dict.h>
++#include <libavutil/error.h>
++#include "misc/thread_tools.h"
++#include "stream.h"
++
++#define NETWORK_DISC_PROTOCOL "network-disc"
++
++struct network_disc {
++    struct stream *parent;
++    AVIOContext *input;
++    int64_t size;
++};
++
++static inline bool is_network_disc(const struct stream *s)
++{
++    return !strncasecmp(s->url, NETWORK_DISC_PROTOCOL "://",
++                        sizeof(NETWORK_DISC_PROTOCOL "://") - 1);
++}
++
++static inline int network_disc_cancel(void *opaque)
++{
++    struct network_disc *disc = opaque;
++    return mp_cancel_test(disc->parent->cancel);
++}
++
++static inline void network_disc_close(void *opaque)
++{
++    struct network_disc *disc = opaque;
++    avio_closep(&disc->input);
++}
++
++static inline struct network_disc *network_disc_open(struct stream *s, const char *url)
++{
++    const char prefix[] = "http://127.0.0.1:";
++    if (!url || strncmp(url, prefix, sizeof(prefix) - 1) ||
++        strpbrk(url, "@?#\r\n"))
++        return NULL;
++
++    struct network_disc *disc = talloc_zero(s, struct network_disc);
++    disc->parent = s;
++    talloc_set_destructor(disc, network_disc_close);
++    AVIOInterruptCB cancel = {.callback = network_disc_cancel, .opaque = disc};
++    AVDictionary *options = NULL;
++    av_dict_set(&options, "http_proxy", "", 0);
++    av_dict_set(&options, "max_redirects", "0", 0);
++    av_dict_set(&options, "protocol_whitelist", "http,tcp", 0);
++    av_dict_set(&options, "rw_timeout", "15000000", 0);
++    av_dict_set(&options, "timeout", "15000000", 0);
++    int result = avio_open2(&disc->input, url, AVIO_FLAG_READ, &cancel, &options);
++    av_dict_free(&options);
++    if (result >= 0 && (disc->input->seekable & AVIO_SEEKABLE_NORMAL)) {
++        disc->size = avio_size(disc->input);
++        if (disc->size > 0)
++            return disc;
++    }
++
++    MP_ERR(s, "Network disc ISO open or seek failed (code=%d).\n", result);
++    talloc_free(disc);
++    return NULL;
++}
++
++static inline int network_disc_seek(struct network_disc *disc, uint64_t offset)
++{
++    if (offset > (uint64_t)disc->size || network_disc_cancel(disc))
++        return -1;
++    return avio_seek(disc->input, offset, SEEK_SET) == (int64_t)offset ? 0 : -1;
++}
++
++static inline int network_disc_read(struct network_disc *disc, void *buffer, int count)
++{
++    if (count < 0 || network_disc_cancel(disc))
++        return -1;
++    if (!count)
++        return 0;
++    int bytes = avio_read(disc->input, buffer, count);
++    return bytes == AVERROR_EOF ? 0 : bytes;
++}
++
++#endif
+diff --git a/stream/stream_bluray.c b/stream/stream_bluray.c
+--- a/stream/stream_bluray.c
++++ b/stream/stream_bluray.c
+@@ -86,7 +86,6 @@
+         {"device", OPT_STRING(bluray_device), .flags = M_OPT_FILE},
+         {"key-file", OPT_STRING(keyfile), .flags = M_OPT_FILE},
+         {"network-root", OPT_STRING(bluray_network_root)},
+-        {"network-image", OPT_STRING(bluray_network_image)},
+         {"angle", OPT_INT(angle), M_RANGE(1, 999)},
+         {"min-title-length", OPT_INT(min_title_length), M_RANGE(0, 86400)},
+         {"region", OPT_CHOICE(region, {"auto", 0}, {"a", 1}, {"b", 2}, {"c", 4})},
+@@ -1532,12 +1531,13 @@
+     if (b->opts->keyfile && b->opts->keyfile[0])
+         keyfile = mp_get_user_path(NULL, s->global, b->opts->keyfile);
+     const char *network_root = b->opts->bluray_network_root;
+-    const char *network_image = b->opts->bluray_network_image;
+-    bool use_image = network_image && network_image[0];
++    bool use_image = is_network_disc(s);
+     bool use_root = network_root && network_root[0];
+     int opened;
+     if (use_image) {
+-        opened = bd_network_open_image(bd, s, network_image);
++        struct MPOpts *opts = mp_get_config_group(NULL, s->global, &mp_opt_root);
++        opened = bd_network_open_image(bd, s, opts->network_disc_image);
++        talloc_free(opts);
+     } else {
+         opened = use_root ? bd_network_open(bd, s, device_tmp, network_root)
+                           : bd_open_disc(bd, device_tmp, keyfile);
+@@ -1701,6 +1701,7 @@
+ {
+     struct bluray_priv_s *b = talloc_zero(s, struct bluray_priv_s);
+     s->priv = b;
++    b->probing = is_network_disc(s);
+ 
+     bstr title, bdevice, rest = { .len = 0 };
+     bstr_split_tok(bstr0(s->path), "/", &title, &bdevice);
+@@ -1754,7 +1755,7 @@
+ const stream_info_t stream_info_bluray = {
+     .name = "bd",
+     .open = bluray_stream_open,
+-    .protocols = (const char*const[]){ "bd", "br", "bluray", NULL },
++    .protocols = (const char*const[]){ "bd", "br", "bluray", NETWORK_DISC_PROTOCOL, NULL },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+ 
+diff --git a/stream/stream_dvdnav.c b/stream/stream_dvdnav.c
+--- a/stream/stream_dvdnav.c
++++ b/stream/stream_dvdnav.c
+@@ -49,6 +49,7 @@
+ #include "osdep/threads.h"
+ #include "osdep/timer.h"
+ #include "stream.h"
++#include "dvd_network.h"
+ #include "demux/demux.h"
+ #include "video/csputils.h"
+ #include "video/out/vo.h"
+@@ -1462,11 +1463,27 @@
+     mp_msg(priv->lib_log, lvl, "\n");
+ }
+ 
++static void dvd_image_log(void *opaque, dvdnav_logger_level_t level,
++                          const char *fmt, va_list va)
++{
++    struct network_disc *disc = opaque;
++    dvdnav_log(disc->parent->priv, level, fmt, va);
++}
++
+ static dvdnav_status_t nav_open(stream_t *stream, dvdnav_t **dest, const char *path)
+ {
+     struct priv *priv = stream->priv;
+     priv->lib_log = mp_log_new(stream, stream->log, "/libdvdnav");
+     const dvdnav_logger_cb logger_cb = { .pf_log = dvdnav_log };
++    if (is_network_disc(stream)) {
++        struct MPOpts *opts = mp_get_config_group(NULL, stream->global, &mp_opt_root);
++        struct network_disc *disc = network_disc_open(stream, opts->network_disc_image);
++        talloc_free(opts);
++        if (!disc)
++            return DVDNAV_STATUS_ERR;
++        const dvdnav_logger_cb image_logger = { .pf_log = dvd_image_log };
++        return dvdnav_open_stream2(dest, disc, &image_logger, &dvd_image_callbacks);
++    }
+     return dvdnav_open2(dest, priv, &logger_cb, path);
+ }
+ 
+@@ -1512,14 +1529,12 @@
+     struct priv *priv = stream->priv;
+     const char *title_str;
+ 
+-    if (!filename)
+-        return NULL;
+-
+-    if (!(priv->filename = mp_get_user_path(priv, stream->global, filename)))
+-        return NULL;
+-
+-    priv->dvd_speed = priv->opts->speed;
+-    dvd_set_speed(stream, priv->filename, priv->dvd_speed);
++    if (!is_network_disc(stream)) {
++        if (!filename || !(priv->filename = mp_get_user_path(priv, stream->global, filename)))
++            return NULL;
++        priv->dvd_speed = priv->opts->speed;
++        dvd_set_speed(stream, priv->filename, priv->dvd_speed);
++    }
+ 
+     if (nav_open(stream, &priv->dvdnav, priv->filename) != DVDNAV_STATUS_OK)
+         return NULL;
+@@ -1640,6 +1655,10 @@
+     stream->fill_buffer = fill_buffer;
+     stream->control = control;
+     stream->close = stream_dvdnav_close;
++    if (is_network_disc(stream)) {
++        stream->streaming = true;
++        stream->is_network = true;
++    }
+     stream->demuxer = "+disc";
+     stream->lavf_type = "mpeg";
+ 
+@@ -1654,6 +1673,7 @@
+ {
+     struct priv *priv = talloc_zero(stream, struct priv);
+     stream->priv = priv;
++    priv->probing = is_network_disc(stream);
+ 
+     bstr title, bdevice;
+     bstr_split_tok(bstr0(stream->path), "/", &title, &bdevice);
+@@ -1688,7 +1708,7 @@
+ const stream_info_t stream_info_dvdnav = {
+     .name = "dvdnav",
+     .open = open_s,
+-    .protocols = (const char*const[]){ "dvd", "dvdnav", NULL },
++    .protocols = (const char*const[]){ "dvd", "dvdnav", NETWORK_DISC_PROTOCOL, NULL },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+ 
+diff --git a/stream/stream.c b/stream/stream.c
+--- a/stream/stream.c
++++ b/stream/stream.c
+@@ -78,15 +78,19 @@
+ #endif
+ #if HAVE_DVDA
+     &stream_info_ifo_dvda,
+-    &stream_info_dvda,
+ #endif
+ #if HAVE_DVDNAV
+     &stream_info_ifo_dvdnav,
+-    &stream_info_dvdnav,
+ #endif
+ #if HAVE_LIBBLURAY
+     &stream_info_bdmv_dir,
+     &stream_info_bluray,
++#endif
++#if HAVE_DVDNAV
++    &stream_info_dvdnav,
++#endif
++#if HAVE_DVDA
++    &stream_info_dvda,
+ #endif
+ #if HAVE_LIBARCHIVE
+     &stream_info_libarchive,
+diff --git a/demux/demux_disc.c b/demux/demux_disc.c
+--- a/demux/demux_disc.c
++++ b/demux/demux_disc.c
+@@ -1143,6 +1143,9 @@
+     p->is_bd = strcmp(sname, "bd") == 0 ||
+                strcmp(sname, "bdmv/bluray") == 0;
+ 
++    if (p->is_dvd && cur->is_network)
++        demuxer->filetype = "dvd";
++
+     if (p->is_cdda)
+         params.force_format = "+rawaudio";
+ 
+diff --git a/stream/dvd_network.h b/stream/dvd_network.h
+new file mode 100644
+--- /dev/null
++++ b/stream/dvd_network.h
+@@ -0,0 +1,47 @@
++/* DVD-Video and DVD-Audio byte callbacks for a network ISO.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef MP_DVD_NETWORK_H
++#define MP_DVD_NETWORK_H
++
++#include <limits.h>
++#include <sys/uio.h>
++#include <dvdread/dvd_reader.h>
++#include "network_disc.h"
++
++static int dvd_image_seek(void *opaque, uint64_t offset)
++{
++    return network_disc_seek(opaque, offset);
++}
++
++static int dvd_image_read(void *opaque, void *buffer, int bytes)
++{
++    return network_disc_read(opaque, buffer, bytes);
++}
++
++static int dvd_image_readv(void *opaque, void *buffers, int count)
++{
++    struct iovec *iov = buffers;
++    int total = 0;
++    for (int i = 0; i < count; i++) {
++        if (iov[i].iov_len > (size_t)(INT_MAX - total))
++            return -1;
++        int length = iov[i].iov_len;
++        int bytes = dvd_image_read(opaque, iov[i].iov_base, length);
++        if (bytes < 0)
++            return -1;
++        total += bytes;
++        if (bytes < length)
++            break;
++    }
++    return total;
++}
++
++// libdvdread can retain the callback table until the disc is closed.
++static dvd_reader_stream_cb dvd_image_callbacks = {
++    .pf_seek = dvd_image_seek,
++    .pf_read = dvd_image_read,
++    .pf_readv = dvd_image_readv,
++};
++
++#endif
+diff --git a/stream/stream_dvda.c b/stream/stream_dvda.c
+--- a/stream/stream_dvda.c
++++ b/stream/stream_dvda.c
+@@ -42,6 +42,7 @@
+ #include "options/options.h"
+ #include "options/path.h"
+ #include "stream.h"
++#include "dvd_network.h"
+ 
+ #define TITLE_LONGEST -1
+ 
+@@ -767,6 +768,13 @@
+     mp_msg(priv->lib_log, lvl, "\n");
+ }
+ 
++static void dvda_image_log(void *opaque, dvd_logger_level_t level,
++                           const char *fmt, va_list va)
++{
++    struct network_disc *disc = opaque;
++    dvda_log(disc->parent->priv, level, fmt, va);
++}
++
+ static int open_s_internal(stream_t *stream)
+ {
+     struct priv *priv = stream->priv;
+@@ -785,13 +793,24 @@
+         filename = DEFAULT_OPTICAL_DEVICE;
+     }
+ 
+-    char *path = mp_get_user_path(priv, stream->global, filename);
+-    if (!path)
++    bool network_image = is_network_disc(stream);
++    char *path = network_image ? NULL : mp_get_user_path(priv, stream->global, filename);
++    if (!network_image && !path)
+         goto err;
+ 
+     priv->lib_log = mp_log_new(stream, stream->log, "/libdvdread");
+     const dvd_logger_cb logger_cb = { .pf_log = dvda_log };
+-    priv->dvd = DVDOpenAudio(priv, &logger_cb, path);
++    if (network_image) {
++        struct MPOpts *opts = mp_get_config_group(NULL, stream->global, &mp_opt_root);
++        struct network_disc *disc = network_disc_open(stream, opts->network_disc_image);
++        talloc_free(opts);
++        if (!disc)
++            goto err;
++        const dvd_logger_cb image_logger = { .pf_log = dvda_image_log };
++        priv->dvd = DVDOpenStreamAudio(disc, &image_logger, &dvd_image_callbacks);
++    } else {
++        priv->dvd = DVDOpenAudio(priv, &logger_cb, path);
++    }
+     if (!priv->dvd) {
+         if (!priv->probing)
+             MP_ERR(stream, "Couldn't open DVD-Audio device: %s\n", path);
+@@ -828,6 +847,10 @@
+     stream->fill_buffer = fill_buffer;
+     stream->control = control;
+     stream->close = stream_dvda_close;
++    if (network_image) {
++        stream->streaming = true;
++        stream->is_network = true;
++    }
+     stream->demuxer = "+disc";
+     stream->lavf_type = "mpeg";
+ 
+@@ -843,6 +866,7 @@
+     struct priv *priv = talloc_zero(stream, struct priv);
+     stream->priv = priv;
+     priv->still_pvob = -1;
++    priv->probing = is_network_disc(stream);
+ 
+     bstr title, bdevice;
+     bstr_split_tok(bstr0(stream->path), "/", &title, &bdevice);
+@@ -874,7 +898,7 @@
+ const stream_info_t stream_info_dvda = {
+     .name = "dvda",
+     .open = open_s,
+-    .protocols = (const char *const[]){ "dvda", NULL },
++    .protocols = (const char *const[]){ "dvda", NETWORK_DISC_PROTOCOL, NULL },
+     .stream_origin = STREAM_ORIGIN_UNSAFE,
+ };
+ 

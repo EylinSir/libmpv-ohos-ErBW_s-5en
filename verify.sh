@@ -18,6 +18,10 @@ if ! "$STRINGS" "$LIBMPV" | grep -F 'Network Blu-ray clip open/seek failed' >/de
   echo 'Missing network Blu-ray file access adapter' >&2
   exit 1
 fi
+if ! "$STRINGS" "$LIBMPV" | grep -F 'Network disc ISO open or seek failed' >/dev/null; then
+  echo 'Missing network disc ISO reader' >&2
+  exit 1
+fi
 if ! "$STRINGS" "$LIBMPV" | grep -Fx 'Super Audio CD (SACD)' >/dev/null; then
   echo 'Missing SACD image demuxer' >&2
   exit 1
@@ -38,7 +42,7 @@ fi
 features=$("$STRINGS" "$LIBMPV" | grep "^List of enabled features:")
 configuration=$("$STRINGS" "$LIBMPV" | grep "^Configuration:")
 
-for feature in dvdnav libarchive libbluray ohos ohaudiosuite-hoa; do
+for feature in dvda dvdnav libarchive libbluray ohos ohaudiosuite-hoa; do
   if ! grep -Eq "(^| )$feature( |$)" <<< "$features"; then
     echo "Missing mpv feature: $feature" >&2
     exit 1

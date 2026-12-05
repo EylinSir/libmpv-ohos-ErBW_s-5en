@@ -34,6 +34,7 @@ meson setup .. \
   -Dshaderc=enabled \
   -Dlua=enabled \
   -Dgpl=true \
+  -Ddvda=enabled \
   -Ddvdnav=enabled \
   -Dlibbluray=enabled \
   -Dlibcurl=disabled \

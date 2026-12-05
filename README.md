@@ -96,6 +96,13 @@ back to opening `index.bdmv` as a video. This adapter adds no system-library dep
 `scripts/verify-network-bluray.sh` checks the patched sources and FFmpeg redirect
 option; `verify.sh` checks that the adapter is present in the final library.
 
+The optional `network-disc-image` option supplies the app's loopback HTTP URL
+for an SMB Blu-ray, DVD-Video or DVD-Audio ISO. Opening `network-disc://longest`
+tries the Blu-ray, DVD-Video and DVD-Audio parsers in that order. All three use
+the same seekable FFmpeg HTTP reader. The app clears the option when leaving
+ISO playback. The directory path, local discs and the SACD demuxer retain
+their existing open modes.
+
 The core uses mpv 0.42.0, FFmpeg 9.1 and libplacebo 7.387.0, with
 OpenHarmony changes applied from `patches/`. It builds with the HarmonyOS 7.0
 Release native SDK (API 26). On OpenHarmony, `tls-verify` defaults to `no`.
