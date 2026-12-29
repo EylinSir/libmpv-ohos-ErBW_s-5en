@@ -1,0 +1,92 @@
+--- a/libavcodec/avcodec.h
++++ b/libavcodec/avcodec.h
+@@ -2948,6 +2948,11 @@
+ /** Enable runtime OHCodec diagnostics; ignored for other decoders. */
+ void avcodec_ohcodec_set_diagnostics(AVCodecContext *avctx, int enabled);
+ 
++#ifdef __OHOS__
++/* Only the owner of an open video decoder may read this snapshot. */
++int avcodec_ohos_frame_tids(const AVCodecContext *avctx, int *out, int capacity);
++#endif
++
+ /**
+  * Fill AVFrame audio data and linesize pointers.
+  *
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -23,6 +23,9 @@
+  */
+ 
+ #include <stdatomic.h>
++#ifdef __OHOS__
++#include <unistd.h>
++#endif
+ 
+ #include "avcodec.h"
+ #include "avcodec_internal.h"
+@@ -76,6 +79,9 @@
+  * Context used by codec threads and stored in their AVCodecInternal thread_ctx.
+  */
+ typedef struct PerThreadContext {
++#ifdef __OHOS__
++    atomic_int perf_tid;
++#endif
+     struct FrameThreadContext *parent;
+ 
+     pthread_t      thread;
+@@ -238,6 +244,24 @@
+  * not provide an update_thread_context method, or if the codec returns
+  * before calling it.
+  */
++#ifdef __OHOS__
++int avcodec_ohos_frame_tids(const AVCodecContext *avctx, int *out, int capacity)
++{
++    if (!avctx || !out || !avctx->internal || !(avctx->active_thread_type & FF_THREAD_FRAME))
++        return 0;
++    const FrameThreadContext *f = avctx->internal->thread_ctx;
++    int count = 0;
++    if (f && f->threads) {
++        for (int i = 0; i < avctx->thread_count && count < capacity; i++) {
++            int tid = atomic_load(&f->threads[i].perf_tid);
++            if (tid > 0)
++                out[count++] = tid;
++        }
++    }
++    return count;
++}
++#endif
++
+ static attribute_align_arg void *frame_worker_thread(void *arg)
+ {
+     PerThreadContext *p = arg;
+@@ -245,6 +269,9 @@
+     const FFCodec *codec = ffcodec(avctx->codec);
+ 
+     thread_set_name(p);
++#ifdef __OHOS__
++    atomic_store(&p->perf_tid, gettid());
++#endif
+ 
+     pthread_mutex_lock(&p->mutex);
+     while (1) {
+@@ -328,7 +355,9 @@
+         pthread_mutex_unlock(&p->progress_mutex);
+     }
+     pthread_mutex_unlock(&p->mutex);
+-
++#ifdef __OHOS__
++    atomic_store(&p->perf_tid, 0);
++#endif
+     return NULL;
+ }
+ 
+@@ -918,6 +947,9 @@
+ 
+     atomic_init(&p->debug_threads, (copy->debug & FF_DEBUG_THREADS) != 0);
+ 
++#ifdef __OHOS__
++    atomic_init(&p->perf_tid, 0);
++#endif
+     err = AVERROR(pthread_create(&p->thread, NULL, frame_worker_thread, p));
+     if (err < 0)
+         return err;

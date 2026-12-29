@@ -1,0 +1,176 @@
+--- a/common/global.h
++++ b/common/global.h
+@@ -14,7 +14,8 @@
+     struct curl_ctx *curl;
+ #ifdef __OHOS__
+     // Zero initialized with this core. Never share thread IDs across players.
+-    int perf_tids[4];
++    // Slots 0..2 core/decoder/VO, 3..5 demuxers, 6..15 software frame workers.
++    int perf_tids[16];
+ #endif
+ };
+ 
+@@ -25,6 +26,15 @@
+ static inline void mp_perf_thread(struct mpv_global *g, enum mp_perf_role role, int enter)
+ {
+     int tid = gettid();
++    if (role == MP_PERF_DEMUX) {
++        for (int i = MP_PERF_DEMUX; i < 6; i++) {
++            int expected = enter ? 0 : tid;
++            if (__atomic_compare_exchange_n(&g->perf_tids[i], &expected, enter ? tid : 0,
++                                            0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++                break;
++        }
++        return;
++    }
+     if (enter)
+         __atomic_store_n(&g->perf_tids[role], tid, __ATOMIC_RELEASE);
+     else
+--- a/player/client.c
++++ b/player/client.c
+@@ -592,6 +592,19 @@
+ }
+ 
+ #ifdef __OHOS__
++// Preserve empty positions so the wrapper can select roles without calling
++// into the core or waiting for a decoder. Keep the dense getter for old callers.
++MPV_EXPORT int mpv_ohos_get_perf_slots(mpv_handle *ctx, int *out, int capacity)
++{
++    if (!ctx || !out || capacity <= 0)
++        return 0;
++    struct mpv_global *g = mp_client_get_global(ctx);
++    int n = MPMIN(capacity, (int)MP_ARRAY_SIZE(g->perf_tids));
++    for (int i = 0; i < n; i++)
++        out[i] = __atomic_load_n(&g->perf_tids[i], __ATOMIC_ACQUIRE);
++    return n;
++}
++
+ // Optional extension. Caller owns a live client for the duration of this snapshot.
+ MPV_EXPORT int mpv_ohos_get_perf_tids(mpv_handle *ctx, int *out, int capacity)
+ {
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -32,6 +32,7 @@
+ 
+ #include "mpv_talloc.h"
+ #include "common/msg.h"
++#include "common/global.h"
+ #include "options/m_config.h"
+ #include "options/options.h"
+ #include "osdep/threads.h"
+@@ -197,6 +198,10 @@
+ };
+ 
+ typedef struct lavc_ctx {
++#ifdef __OHOS__
++    int perf_workers[10];
++    bool perf_checked;
++#endif
+     struct mp_log *log;
+     struct m_config_cache *opts_cache;
+     struct vd_lavc_params *opts;
+@@ -726,6 +731,27 @@
+     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
+ }
+ 
++#ifdef __OHOS__
++// Only touch FFmpeg internals via the decoder owner on open and first picture.
++// Publish copies, never codec pointers, to the event thread.
++static void perf_workers(struct mp_filter *vd, bool attach)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++    int ids[10] = {0};
++    if (attach && !ctx->use_hwdec)
++        avcodec_ohos_frame_tids(ctx->avctx, ids, MP_ARRAY_SIZE(ids));
++    for (int i = 0; i < MP_ARRAY_SIZE(ids); i++) {
++        int *slot = &vd->global->perf_tids[6 + i];
++        int old = ctx->perf_workers[i];
++        if (old && old != ids[i])
++            __atomic_compare_exchange_n(slot, &old, 0, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++        if (ids[i])
++            __atomic_store_n(slot, ids[i], __ATOMIC_RELEASE);
++        ctx->perf_workers[i] = ids[i];
++    }
++}
++#endif
++
+ static void init_avctx(struct mp_filter *vd)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -929,6 +955,10 @@
+     /* open it */
+     if (avcodec_open2(avctx, lavc_codec, NULL) < 0)
+         goto error;
++#ifdef __OHOS__
++    ctx->perf_checked = ctx->use_hwdec;
++    perf_workers(vd, true);
++#endif
+ 
+     // Sometimes, the first packet contains information required for correct
+     // decoding of the rest of the stream. The only currently known case is the
+@@ -990,6 +1020,9 @@
+     mp_free_av_packet(&ctx->avpkt);
+     av_buffer_unref(&ctx->cached_hw_frames_ctx);
+ 
++#ifdef __OHOS__
++    perf_workers(vd, false);
++#endif
+     avcodec_free_context(&ctx->avctx);
+ 
+     av_buffer_unref(&ctx->hwdec_dev);
+@@ -1378,6 +1411,12 @@
+ 
+     // If something was decoded successfully, it must return a frame with valid
+     // data.
++#ifdef __OHOS__
++    if (!ctx->perf_checked) {
++        perf_workers(vd, true);
++        ctx->perf_checked = true;
++    }
++#endif
+     mp_assert(ctx->pic->buf[0]);
+ 
+     struct mp_image *mpi = mp_image_from_av_frame(ctx->pic);
+--- a/player/command.c
++++ b/player/command.c
+@@ -760,6 +760,14 @@
+     if (mpctx->total_avsync_change == MP_NOPTS_VALUE)
+         return M_PROPERTY_UNAVAILABLE;
+     return m_property_double_ro(action, arg, mpctx->total_avsync_change);
++}
++
++static int mp_property_ohos_video_ready(void *ctx, struct m_property *prop,
++                                        int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    return m_property_bool_ro(action, arg, mpctx->vo_chain &&
++        (mpctx->video_status == STATUS_READY || mpctx->video_status == STATUS_PLAYING));
+ }
+ 
+ static int mp_property_frame_drop_dec(void *ctx, struct m_property *prop,
+@@ -4712,6 +4720,7 @@
+     {"vsync-ratio", mp_property_vsync_ratio},
+     {"display-width", mp_property_display_resolution},
+     {"display-height", mp_property_display_resolution},
++    {"ohos-video-ready", mp_property_ohos_video_ready},
+     {"decoder-frame-drop-count", mp_property_frame_drop_dec},
+     {"frame-drop-count", mp_property_frame_drop_vo},
+     {"vo-delayed-frame-count", mp_property_vo_delayed_frame_count},
+--- a/player/video.c
++++ b/player/video.c
+@@ -129,6 +129,7 @@
+     mpctx->display_sync_active = 0;
+ 
+     mpctx->video_status = mpctx->vo_chain ? STATUS_SYNCING : STATUS_EOF;
++    mp_notify_property(mpctx, "ohos-video-ready");
+ }
+ 
+ void uninit_video_out(struct MPContext *mpctx)
+@@ -1378,6 +1379,7 @@
+     if (mpctx->video_status < STATUS_PLAYING) {
+         mpctx->video_status = STATUS_READY;
+         update_playback_sync(mpctx);
++        mp_notify_property(mpctx, "ohos-video-ready");
+         // After a seek, make sure to wait until the first frame is visible.
+         if (!opts->video_latency_hacks) {
+             vo_wait_frame(vo);

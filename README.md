@@ -140,6 +140,28 @@ The same check can audit a library extracted from a HAP with
 to the SDK tools when needed). This prevents a network feature's missing static
 dependency from breaking the shared native module and both player engines.
 
+## Optional playback scheduling hints
+
+OHOS builds export `int mpv_ohos_get_perf_tids(mpv_handle *ctx, int *out, int capacity)`.
+Keep the client alive during the call. The return value counts positive thread IDs
+written for this core. The companion `mpv_ohos_get_perf_slots` has the same
+signature and returns the number of slots written, including zeroes. Slots 0–2
+are core, optional asynchronous decoder and VO, 3–5 are demuxers and 6–15
+are FFmpeg software frame workers. Synchronous decoding runs on the core.
+This does not enable decoder queues or change FFmpeg thread counts. External
+codec libraries and slice workers are outside the frame pool. Take a fresh
+snapshot per request. IDs can disappear during playback.
+
+Observe `ohos-video-ready` after re-enabling video when audio continued playing.
+It follows the synchronized frame submission even without a playback restart.
+Run `python3 scripts/verify-mpv-perfhint.py path/to/patched/mpv` for host checks.
+
+The app resolves this extension dynamically. Older libraries still allow scene
+hints without thread IDs. The wrapper resolves FAST Kit at runtime and handles
+foreground state, cooldowns and termination. libmpv itself has no FAST dependency.
+Verify the export in the final ARM64 library and compare first-frame and seek
+latencies with hints enabled and disabled on a physical device.
+
 ## Default optional audio workgroup
 
 The `ohaudio` PCM output automatically probes all seven API 20 audio-workgroup

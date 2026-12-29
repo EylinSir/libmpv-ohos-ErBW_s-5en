@@ -1,0 +1,126 @@
+--- a/common/global.h
++++ b/common/global.h
+@@ -12,6 +12,27 @@
+     struct stats_base *stats;
+     struct demux_packet_pool *packet_pool;
+     struct curl_ctx *curl;
++#ifdef __OHOS__
++    // Zero initialized with this core. Never share thread IDs across players.
++    int perf_tids[4];
++#endif
+ };
+ 
++#ifdef __OHOS__
++#include <unistd.h>
++enum mp_perf_role { MP_PERF_CORE, MP_PERF_VIDEO, MP_PERF_VO, MP_PERF_DEMUX };
++
++static inline void mp_perf_thread(struct mpv_global *g, enum mp_perf_role role, int enter)
++{
++    int tid = gettid();
++    if (enter)
++        __atomic_store_n(&g->perf_tids[role], tid, __ATOMIC_RELEASE);
++    else
++        __atomic_compare_exchange_n(&g->perf_tids[role], &tid, 0, 0,
++                                    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++}
++#else
++#define mp_perf_thread(...) ((void)0)
+ #endif
++
++#endif
+--- a/player/client.c
++++ b/player/client.c
+@@ -591,11 +591,29 @@
+     return res;
+ }
+ 
++#ifdef __OHOS__
++// Optional extension. Caller owns a live client for the duration of this snapshot.
++MPV_EXPORT int mpv_ohos_get_perf_tids(mpv_handle *ctx, int *out, int capacity)
++{
++    if (!ctx || !out || capacity <= 0)
++        return 0;
++    struct mpv_global *g = mp_client_get_global(ctx);
++    int count = 0;
++    for (int i = 0; i < MP_ARRAY_SIZE(g->perf_tids) && count < capacity; i++) {
++        int tid = __atomic_load_n(&g->perf_tids[i], __ATOMIC_ACQUIRE);
++        if (tid > 0)
++            out[count++] = tid;
++    }
++    return count;
++}
++#endif
++
+ static MP_THREAD_VOID core_thread(void *p)
+ {
+     struct MPContext *mpctx = p;
+ 
+     mp_thread_set_name("core");
++    mp_perf_thread(mpctx->global, MP_PERF_CORE, 1);
+ 
+     while (!mpctx->initialized && mpctx->stop_play != PT_QUIT)
+         mp_idle(mpctx);
+@@ -603,6 +621,7 @@
+     if (mpctx->initialized)
+         mp_play_files(mpctx);
+ 
++    mp_perf_thread(mpctx->global, MP_PERF_CORE, 0);
+     // This actually waits until all clients are gone before actually
+     // destroying mpctx. Actual destruction is done by whatever destroys
+     // the last mpv_handle.
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -1312,6 +1312,8 @@
+     case STREAM_AUDIO: t_name = "dec/audio"; break;
+     }
+     mp_thread_set_name(t_name);
++    if (p->header->type == STREAM_VIDEO)
++        mp_perf_thread(p->dec_root_filter->global, MP_PERF_VIDEO, 1);
+ 
+     while (!p->request_terminate_dec_thread) {
+         mp_filter_graph_run(p->dec_root_filter);
+@@ -1319,6 +1321,8 @@
+         mp_dispatch_queue_process(p->dec_dispatch, INFINITY);
+     }
+ 
++    if (p->header->type == STREAM_VIDEO)
++        mp_perf_thread(p->dec_root_filter->global, MP_PERF_VIDEO, 0);
+     MP_THREAD_RETURN();
+ }
+ 
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -1162,6 +1162,7 @@
+     bool vo_paused = false;
+ 
+     mp_thread_set_name("vo");
++    mp_perf_thread(vo->global, MP_PERF_VO, 1);
+ 
+     if (vo->driver->get_image) {
+         in->dr_helper = dr_helper_create(in->dispatch, get_image_vo, vo);
+@@ -1259,6 +1260,7 @@
+     in->current_frame = NULL;
+     vo->driver->uninit(vo);
+ done:
++    mp_perf_thread(vo->global, MP_PERF_VO, 0);
+     TA_FREEP(&in->dr_helper);
+     MP_THREAD_RETURN();
+ }
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -2752,6 +2752,7 @@
+ {
+     struct demux_internal *in = pctx;
+     mp_thread_set_name("demux");
++    mp_perf_thread(in->global, MP_PERF_DEMUX, 1);
+     mp_mutex_lock(&in->lock);
+ 
+     stats_register_thread_cputime(in->stats, "thread");
+@@ -2763,6 +2764,7 @@
+         mp_cond_timedwait_until(&in->wakeup, &in->lock, in->next_cache_update);
+     }
+ 
++    mp_perf_thread(in->global, MP_PERF_DEMUX, 0);
+     if (in->shutdown_async) {
+         mp_mutex_unlock(&in->lock);
+         demux_shutdown(in);

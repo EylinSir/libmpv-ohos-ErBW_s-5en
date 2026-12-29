@@ -55,7 +55,7 @@ if ! grep -q -- "-Dgpl=true" <<< "$configuration"; then
 fi
 
 symbols=$("$NM" -D --defined-only "$LIBMPV")
-for symbol in mpv_create ohos_osd_set_global_surface; do
+for symbol in mpv_create mpv_ohos_get_perf_tids mpv_ohos_get_perf_slots ohos_osd_set_global_surface; do
   if ! grep -Eq "[[:space:]]$symbol$" <<< "$symbols"; then
     echo "Missing required dynamic symbol: $symbol" >&2
     exit 1
@@ -77,6 +77,11 @@ done
 
 dynamic_section=$("$READELF" -d "$LIBMPV")
 workgroup_imports=$("$NM" -D --undefined-only "$LIBMPV")
+if grep -Eq 'libscheduling_optimization' <<< "$dynamic_section" ||
+   grep -Eq '[[:space:]](HMS_FAST_[^ ]+|avcodec_ohos_frame_tids)(@.*)?$' <<< "$workgroup_imports"; then
+  echo "Unexpected FAST dependency or unresolved FFmpeg frame thread helper" >&2
+  exit 1
+fi
 if grep -Eq '[[:space:]](OH_AudioWorkgroup_[A-Za-z0-9_]+|OH_AudioResourceManager_(Create|Release)Workgroup|OH_AudioManager_GetAudioResourceManager)(@.*)?$' <<< "$workgroup_imports"; then
   echo "Audio workgroup APIs must remain optional runtime-resolved symbols" >&2
   exit 1
