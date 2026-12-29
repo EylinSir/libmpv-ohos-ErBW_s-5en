@@ -1,0 +1,13 @@
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -22,6 +22,10 @@
+  * @see doc/multithreading.txt
+  */
+ 
++#if defined(__OHOS__) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE
++#endif
++
+ #include <stdatomic.h>
+ #ifdef __OHOS__
+ #include <unistd.h>
