@@ -7,7 +7,10 @@ threading, output frames, send and receive costs and catch-up requests once
 per second. A request is not a count of skipped frames. When container FPS
 is missing, decoder catch-up requires eight consistent video intervals.
 During catch-up the software VP9 decoder may omit deblocking on displayed
-non-reference pictures. Reference pictures and decoder state are preserved.
+non-reference pictures. With six or more frames of forward backlog, at
+most every other accepted packet is eligible to skip the reconstruction
+pass on a disposable two-pass VP9 picture. Reference pictures, entropy
+updates and decoder progress are preserved. Seeking keeps its own policy.
 
 CI builds ARM64 only. The `artifact` download contains `libmpv_aarch64.zip`
 with `libmpv.so` and its matching public headers under `include/`. Use the

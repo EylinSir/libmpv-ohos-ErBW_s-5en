@@ -1,0 +1,83 @@
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -80,7 +80,7 @@
+     VDCTRL_GET_HWDEC,
+     VDCTRL_REINIT,
+     VDCTRL_GET_BFRAMES,
+-    // framedrop mode: 0=none, 1=standard, 2=hrseek
++    // framedrop mode: 0=none, 1=standard, 2=hrseek, 3=deep backlog
+     VDCTRL_SET_FRAMEDROP,
+     // int*: extra hw surfaces retained
+     VDCTRL_SET_EXTRA_HW_FRAMES,
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -1095,7 +1095,7 @@
+ 
+         mp_mutex_lock(&p->cache_lock);
+         if (p->attempt_framedrops)
+-            framedrop_type = 1;
++            framedrop_type = p->attempt_framedrops >= 6 && p->play_dir > 0 ? 3 : 1;
+         mp_mutex_unlock(&p->cache_lock);
+ 
+         if (start_pts != MP_NOPTS_VALUE && packet && p->play_dir > 0 &&
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -234,6 +234,7 @@
+ 
+     bool intra_only;
+     int framedrop_flags;
++    bool offered_skip;
+     int extra_hw_frames_hint; // VDCTRL_SET_EXTRA_HW_FRAMES
+ 
+     bool hw_probing;
+@@ -995,6 +996,7 @@
+     if (ctx->avctx && avcodec_is_open(ctx->avctx))
+         avcodec_flush_buffers(ctx->avctx);
+     ctx->stats.start = 0;
++    ctx->offered_skip = false;
+     ctx->flushing = false;
+     ctx->hwdec_request_reinit = false;
+     // Wait for the first keyframe after reset to ensure the decoder state is
+@@ -1281,7 +1283,7 @@
+     if (!avctx)
+         return;
+ 
+-    int drop = ctx->framedrop_flags;
++    int drop = ctx->framedrop_flags == 3 ? 1 : ctx->framedrop_flags;
+     // Do not discard entire VP9 packets: even non-reference frames can
+     // update decoder state. Respect explicit filter and frame-drop options.
+     if (!ctx->use_hwdec && avctx->codec_id == AV_CODEC_ID_VP9 &&
+@@ -1330,7 +1332,7 @@
+         s->sends++;
+         s->send_ns += elapsed;
+         s->send_max = MPMAX(s->send_max, elapsed);
+-        s->catchup += ctx->framedrop_flags == 1;
++        s->catchup += ctx->framedrop_flags == 1 || ctx->framedrop_flags == 3;
+     } else {
+         s->frames += ret >= 0;
+         s->retries += ret == AVERROR(EAGAIN);
+@@ -1378,11 +1380,24 @@
+     if (avctx->skip_frame == AVDISCARD_ALL)
+         return 0;
+ 
++    // Keep the previous deblocking-only path for modest lag. A large
++    // backlog permits at most every other accepted packet to skip pixels.
++    bool bounded = pkt && !ctx->use_hwdec && avctx->codec_id == AV_CODEC_ID_VP9 &&
++                   avctx->codec && !strcmp(avctx->codec->name, "vp9") &&
++                   ctx->skip_frame == AVDISCARD_DEFAULT &&
++                   ctx->saved_loop_filter == AVDISCARD_DEFAULT &&
++                   avctx->skip_frame == AVDISCARD_NONREF &&
++                   avctx->skip_loop_filter == AVDISCARD_NONREF;
++    bool offer = bounded && ctx->framedrop_flags == 3 && !ctx->offered_skip;
++    if (bounded && !offer)
++        avctx->skip_frame = AVDISCARD_DEFAULT;
+     mp_set_av_packet(ctx->avpkt, pkt, &ctx->codec_timebase);
+ 
+     const bool perf = mp_msg_test(vd->log, MSGL_DEBUG);
+     int64_t begin = perf ? mp_time_ns() : 0;
+     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
++    if (ret == 0)
++        ctx->offered_skip = offer;
+     if (perf)
+         record_decode(vd, true, begin, ret);
+     else

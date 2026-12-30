@@ -1,0 +1,48 @@
+--- a/libavcodec/vp9.c
++++ b/libavcodec/vp9.c
+@@ -1614,6 +1614,17 @@
+                 "libvpx-vp9 decoder to decode it.\n");
+ }
+ 
++// Only an existing frame-threaded two-pass decode can finish after
++// entropy/MV/segmentation decoding. Never force a new buffer layout.
++static int vp9_skip_reconstruction(const AVCodecContext *avctx, const VP9Context *s)
++{
++    return s->pass == 1 && !avctx->hwaccel && !avctx->export_side_data &&
++           avctx->skip_frame == AVDISCARD_NONREF &&
++           avctx->skip_loop_filter == AVDISCARD_NONREF &&
++           !s->s.h.refreshrefmask && !s->s.h.invisible &&
++           !s->s.h.keyframe && !s->s.h.intraonly;
++}
++
+ static int vp9_decode_frame(AVCodecContext *avctx, AVFrame *frame,
+                             int *got_frame, AVPacket *pkt)
+ {
+@@ -1621,6 +1632,7 @@
+     int size = pkt->size;
+     VP9Context *s = avctx->priv_data;
+     int ret, i, j, ref;
++    int omit_output = 0;
+     CodedBitstreamUnit *unit;
+     VP9RawFrame *rf;
+ 
+@@ -1841,7 +1853,10 @@
+ 
+         if (s->pass < 2 && s->s.h.refreshctx && !s->s.h.parallelmode) {
+             ff_vp9_adapt_probs(s);
++            omit_output = vp9_skip_reconstruction(avctx, s);
+             ff_thread_finish_setup(avctx);
++            if (omit_output)
++                break; // common finish still publishes progress and next_refs
+         }
+     } while (s->pass++ == 1);
+ 
+@@ -1865,7 +1880,7 @@
+     for (int i = 0; i < 8; i++)
+         ff_progress_frame_replace(&s->s.refs[i], &s->next_refs[i]);
+ 
+-    if (!s->s.h.invisible) {
++    if (!omit_output && !s->s.h.invisible) {
+         if ((ret = av_frame_ref(frame, s->s.frames[CUR_FRAME].tf.f)) < 0)
+             return ret;
+         *got_frame = 1;

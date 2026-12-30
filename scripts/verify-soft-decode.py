@@ -16,16 +16,20 @@ assert "drop == 1 && opts->framedrop == AVDISCARD_NONREF" in vd
 start = mpv.index("float fps = ", mpv.index("static void check_framedrop("))
 end = mpv.index("\n    }", start)
 guard = vp9.index("static int vp9_filter_row(")
+skip = vp9.index("static int vp9_skip_reconstruction(")
+assert "if (!omit_output && !s->s.h.invisible)" in vp9
+assert "ctx->framedrop_flags == 3 && !ctx->offered_skip" in vd
 program = """
 #include <assert.h>
 #include <stdbool.h>
 #include <math.h>
 #define AVDISCARD_NONREF 8
 #define MPCLAMP(x,a,b) fmin(fmax((x),(a)),(b))
-typedef struct {int skip_loop_filter;} AVCodecContext;
+typedef struct {int skip_loop_filter, skip_frame, hwaccel, export_side_data;} AVCodecContext;
 typedef struct {struct {struct {struct {int level;} filter;
-    int refreshrefmask, keyframe, invisible;} h;} s;} VP9Context;
+    int refreshrefmask, keyframe, invisible, intraonly;} h;} s; int pass;} VP9Context;
 """ + vp9[guard:vp9.index("\n}", guard)+2] + """
+""" + vp9[skip:vp9.index("\n}", skip)+2] + """
 struct history {
     int num_past_frames;
     struct {double duration, approx_duration;} past_frames[8];
@@ -71,6 +75,24 @@ int main(void) {
     s.s.h.invisible = 0;
     s.s.h.keyframe = 1;
     assert(vp9_filter_row(&a,&s));
+    s.s.h.keyframe = 0;
+    s.pass = 1;
+    assert(!vp9_skip_reconstruction(&a,&s));
+    a.skip_frame = AVDISCARD_NONREF;
+    assert(vp9_skip_reconstruction(&a,&s));
+    for (int i=0;i<8;i++) {
+        s.s.h.refreshrefmask = 1 << i;
+        assert(!vp9_skip_reconstruction(&a,&s));
+    }
+    s.s.h.refreshrefmask = 0;
+    s.pass = 0; assert(!vp9_skip_reconstruction(&a,&s));
+    s.pass = 2; assert(!vp9_skip_reconstruction(&a,&s));
+    s.pass = 1;
+    s.s.h.keyframe = 1; assert(!vp9_skip_reconstruction(&a,&s)); s.s.h.keyframe = 0;
+    s.s.h.invisible = 1; assert(!vp9_skip_reconstruction(&a,&s)); s.s.h.invisible = 0;
+    s.s.h.intraonly = 1; assert(!vp9_skip_reconstruction(&a,&s)); s.s.h.intraonly = 0;
+    a.hwaccel = 1; assert(!vp9_skip_reconstruction(&a,&s)); a.hwaccel = 0;
+    a.export_side_data = 1; assert(!vp9_skip_reconstruction(&a,&s));
     return 0;
 }
 """
