@@ -1,0 +1,139 @@
+--- a/player/video.c
++++ b/player/video.c
+@@ -368,9 +368,20 @@
+         vo_c->track && vo_c->track->dec && (opts->frame_dropping & 2))
+     {
+         float fps = vo_c->filter->container_fps;
+-        // it's a crappy heuristic; avoid getting upset by incorrect fps
+-        if (fps <= 20 || fps >= 500)
++        // Matroska can lack DefaultDuration. Fall back only after eight
++        // consistent intervals, allowing millisecond timestamp rounding.
++        if (!(fps > 0) && mpctx->num_past_frames >= 8) {
++            double d = mpctx->past_frames[0].approx_duration;
++            bool stable = d > 0 && isfinite(d);
++            for (int i = 0; stable && i < 8; ++i)
++                stable = fabs(mpctx->past_frames[i].duration - d) <= 0.002;
++            if (stable)
++                fps = 1.0 / d;
++        }
++        if (!(fps > 20 && fps < 500)) {
++            mp_decoder_wrapper_set_frame_drops(vo_c->track->dec, 0);
+             return;
++        }
+         double frame_time =  1.0 / fps;
+         // try to drop as many frames as we appear to be behind
+         mp_decoder_wrapper_set_frame_drops(vo_c->track->dec,
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -197,7 +197,14 @@
+     int rank;
+ };
+ 
++struct decode_stats {
++    int64_t start, send_ns, send_max, receive_max;
++    unsigned sends, frames, retries, catchup;
++};
++
+ typedef struct lavc_ctx {
++    struct decode_stats stats;
++    enum AVDiscard saved_loop_filter;
+ #ifdef __OHOS__
+     int perf_workers[10];
+     bool perf_checked;
+@@ -889,6 +896,8 @@
+ 
+     // Do this after the above avopt handling in case it changes values
+     ctx->skip_frame = avctx->skip_frame;
++    ctx->saved_loop_filter = avctx->skip_loop_filter;
++    ctx->stats.start = 0;
+ 
+     if (mp_set_avctx_codec_headers(avctx, c) < 0) {
+         MP_ERR(vd, "Could not set codec parameters.\n");
+@@ -985,6 +994,7 @@
+ 
+     if (ctx->avctx && avcodec_is_open(ctx->avctx))
+         avcodec_flush_buffers(ctx->avctx);
++    ctx->stats.start = 0;
+     ctx->flushing = false;
+     ctx->hwdec_request_reinit = false;
+     // Wait for the first keyframe after reset to ensure the decoder state is
+@@ -1272,6 +1282,13 @@
+         return;
+ 
+     int drop = ctx->framedrop_flags;
++    // Do not discard entire VP9 packets: even non-reference frames can
++    // update decoder state. Respect explicit filter and frame-drop options.
++    if (!ctx->use_hwdec && avctx->codec_id == AV_CODEC_ID_VP9 &&
++        ctx->saved_loop_filter == AVDISCARD_DEFAULT) {
++        avctx->skip_loop_filter = drop == 1 && opts->framedrop == AVDISCARD_NONREF
++            ? AVDISCARD_NONREF : ctx->saved_loop_filter;
++    }
+     if (drop == 1) {
+         avctx->skip_frame = opts->framedrop;    // normal framedrop
+     } else if (drop == 2) {
+@@ -1302,6 +1319,37 @@
+     }
+ }
+ 
++static void record_decode(struct mp_filter *vd, bool send, int64_t begin, int ret)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++    struct decode_stats *s = &ctx->stats;
++    int64_t now = mp_time_ns(), elapsed = now - begin;
++    if (!s->start)
++        *s = (struct decode_stats){.start = begin};
++    if (send) {
++        s->sends++;
++        s->send_ns += elapsed;
++        s->send_max = MPMAX(s->send_max, elapsed);
++        s->catchup += ctx->framedrop_flags == 1;
++    } else {
++        s->frames += ret >= 0;
++        s->retries += ret == AVERROR(EAGAIN);
++        s->receive_max = MPMAX(s->receive_max, elapsed);
++    }
++    if (now - s->start < 1000000000LL && ret != AVERROR_EOF)
++        return;
++    AVCodecContext *av = ctx->avctx;
++    MP_DBG(vd, "[Perf] decode-summary windowMs=%.1f sends=%u frames=%u retries=%u "
++           "sendAvgMs=%.3f sendMaxMs=%.3f receiveMaxMs=%.3f catchupRequests=%u "
++           "codec=%s threads=%d frameThread=%d sliceThread=%d hw=%d\n",
++           (now - s->start) / 1e6, s->sends, s->frames, s->retries,
++           s->sends ? s->send_ns / 1e6 / s->sends : 0., s->send_max / 1e6,
++           s->receive_max / 1e6, s->catchup, av->codec->name, av->thread_count,
++           !!(av->active_thread_type & FF_THREAD_FRAME),
++           !!(av->active_thread_type & FF_THREAD_SLICE), ctx->use_hwdec);
++    s->start = 0;
++}
++
+ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -1336,10 +1384,9 @@
+     int64_t begin = perf ? mp_time_ns() : 0;
+     int ret = avcodec_send_packet(avctx, pkt ? ctx->avpkt : NULL);
+     if (perf)
+-        MP_DBG(vd, "[Perf] decode-send monoNs=%lld costMs=%.3f pts=%.6f dts=%.6f bytes=%zu ret=%d delayQueue=%d\n",
+-               (long long)begin, (mp_time_ns() - begin) / 1e6,
+-               pkt ? pkt->pts : MP_NOPTS_VALUE, pkt ? pkt->dts : MP_NOPTS_VALUE,
+-               pkt ? pkt->len : 0, ret, ctx->num_delay_queue);
++        record_decode(vd, true, begin, ret);
++    else
++        ctx->stats.start = 0;
+     if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+         return ret;
+ 
+@@ -1387,10 +1434,9 @@
+     int64_t begin = perf ? mp_time_ns() : 0;
+     int ret = avcodec_receive_frame(avctx, ctx->pic);
+     if (perf)
+-        MP_DBG(vd, "[Perf] decode-receive monoNs=%lld costMs=%.3f ptsRaw=%lld ret=%d delayQueue=%d format=%d\n",
+-               (long long)begin, (mp_time_ns() - begin) / 1e6,
+-               (long long)(ret >= 0 ? ctx->pic->pts : AV_NOPTS_VALUE), ret,
+-               ctx->num_delay_queue, ret >= 0 ? ctx->pic->format : -1);
++        record_decode(vd, false, begin, ret);
++    else
++        ctx->stats.start = 0;
+     if (ret < 0) {
+         if (ret == AVERROR_EOF) {
+             // If flushing was initialized earlier and has ended now, make it

@@ -283,7 +283,7 @@ if ! "$STRINGS" "$LIBMPV" | grep -F \
   exit 1
 fi
 
-for marker in "[Perf] decode-send" "[Perf] decode-receive" \
+for marker in "[Perf] decode-summary" "catchupRequests=" \
               "[Perf] surface-draw" "[Perf] surface-submit" \
               "[Perf] audio-clock" "[Perf] codec-policy" \
               "[Perf] codec-input" "[Perf] codec-output" \

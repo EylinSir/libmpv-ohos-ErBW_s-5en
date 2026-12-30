@@ -2,6 +2,13 @@
 
 Build scripts of [libmpv](https://github.com/mpv-player/mpv) for OpenHarmony ARM64 and x86_64.
 
+With playback diagnostics enabled, `[Perf] decode-summary` reports decoder
+threading, output frames, send and receive costs and catch-up requests once
+per second. A request is not a count of skipped frames. When container FPS
+is missing, decoder catch-up requires eight consistent video intervals.
+During catch-up the software VP9 decoder may omit deblocking on displayed
+non-reference pictures. Reference pictures and decoder state are preserved.
+
 CI builds ARM64 only. The `artifact` download contains `libmpv_aarch64.zip`
 with `libmpv.so` and its matching public headers under `include/`. Use the
 matching headers when rebuilding the app wrapper for FFmpeg 9.
